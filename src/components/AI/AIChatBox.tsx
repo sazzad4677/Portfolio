@@ -2,9 +2,9 @@ import React, { useRef, useEffect, useCallback, useState, useMemo } from "react"
 import { useChat } from "ai/react";
 import { motion, AnimatePresence } from "framer-motion";
 import { X, Send, Sparkles, User, AlertCircle, RotateCw, Square, Copy, Check } from "lucide-react";
-import ReactMarkdown from "react-markdown";
 import { cn } from "@/lib/utils";
 import type { OpenChatDetail } from "@/lib/aiChatEvents";
+import LazyMarkdown from "./LazyMarkdown";
 
 /**
  * Sentinel returned by the server when a streaming response aborts before any
@@ -228,17 +228,26 @@ export default function AIChatBox({
             // so the route can try the next (provider, model) candidate.
             if (
                 message.role === "assistant" &&
-                message.content === RETRY_SENTINEL &&
-                retryCountRef.current < MAX_RETRY_COUNT
+                message.content === RETRY_SENTINEL
             ) {
-                retryCountRef.current += 1;
-                // Find the most recent user message to re-send.
-                const lastUser = [...messages].reverse().find((m) => m.role === "user");
-                if (!lastUser) return;
-                // Drop the empty assistant turn so the timeline stays clean.
-                setMessages((prev) => prev.filter((m) => !(m.role === "assistant" && m.content === RETRY_SENTINEL)));
-                // Re-append the same prompt. useChat will POST again.
-                append({ role: "user", content: lastUser.content });
+                if (retryCountRef.current < MAX_RETRY_COUNT) {
+                    retryCountRef.current += 1;
+                    // Find the most recent user message to re-send.
+                    const lastUser = [...messages].reverse().find((m) => m.role === "user");
+                    if (!lastUser) return;
+                    // Drop the empty assistant turn so the timeline stays clean.
+                    setMessages((prev) => prev.filter((m) => !(m.role === "assistant" && m.content === RETRY_SENTINEL)));
+                    // Re-append the same prompt. useChat will POST again.
+                    append({ role: "user", content: lastUser.content });
+                } else {
+                    setMessages((prev) =>
+                        prev.map((m) =>
+                            m.id === message.id
+                                ? { ...m, content: "Sorry, the free AI model took too long to respond. Please try sending your message again." }
+                                : m
+                        )
+                    );
+                }
             }
         },
     });
@@ -471,7 +480,7 @@ export default function AIChatBox({
                                         )}
                                     >
                                         {m.role === "assistant" ? (
-                                            <ReactMarkdown
+                                            <LazyMarkdown
                                                 components={{
                                                     p: ({ children }) => (
                                                         <p className="mb-2 last:mb-0">{children}</p>
@@ -504,7 +513,7 @@ export default function AIChatBox({
                                                 }}
                                             >
                                                 {m.content}
-                                            </ReactMarkdown>
+                                            </LazyMarkdown>
                                         ) : (
                                             m.content
                                         )}

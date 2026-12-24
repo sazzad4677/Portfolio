@@ -67,10 +67,13 @@ const GATEWAY_STATIC: string[] = dedupe([
 ]);
 
 const OPENROUTER_STATIC: string[] = dedupe([
-  // The live probe at module load will populate this with the current
-  // free-tier model list. The only static fallback below is used only if
-  // the probe is unreachable AND the user pinned a model via env var.
+  // Operator-pinned model first, then curated free-tier fallbacks so even a
+  // cold Edge isolate (before the live probe finishes) has working slugs.
+  // `openrouter/free` is OpenRouter's maintained router for free models.
   process.env.OPENROUTER_MODEL ?? "",
+  "openrouter/free",
+  "recursive/flint-v1.1:free",
+  "liquid/lfm-3-1.7b:free",
   // "meta-llama/llama-3.1-8b-instruct:free", // CONFIRMED PAID-ONLY 2026 — do not re-enable without probe verification
   // "google/gemma-2-9b-it:free",             // CONFIRMED PAID-ONLY 2026
   // "qwen/qwen-2.5-72b-instruct:free",       // CONFIRMED PAID-ONLY 2026
@@ -189,6 +192,10 @@ function isFreePricing(m: ModelEntry): boolean {
   return prompt === "0" && completion === "0";
 }
 
+function isChatModelId(id: string): boolean {
+  return !/lyria|tts|whisper|embed|rerank|moderation|dall-e|imagen/i.test(id);
+}
+
 /**
  * Probe a provider for its current free model list. Fail-open: on any
  * error, returns the static list and logs a single warning.
@@ -205,8 +212,10 @@ async function probeFreeModels(provider: Provider): Promise<string[]> {
     if (!res.ok) throw new Error(`status ${res.status}`);
     const json = (await res.json()) as ModelsResponse;
     const free = (json.data ?? [])
-      .filter((m) => m.id && isFreePricing(m))
-      .map((m) => m.id as string);
+      .filter((m): m is ModelEntry & { id: string } =>
+        Boolean(m.id) && isChatModelId(m.id as string) && isFreePricing(m)
+      )
+      .map((m) => m.id);
     if (free.length === 0) {
       console.warn(
         `[chatProviders] ${provider.name} probe returned 0 free models — keeping static list.`
@@ -245,10 +254,10 @@ function getProviderFreeModels(provider: Provider): Promise<string[]> {
   const staticList = provider.candidateModels;
   const promise = probeFreeModels(provider)
     .then((free) => {
-      // Probe-first merge: live-verified-free models first, then the static
-      // list (so any operator-pinned model still wins even if it isn't in
-      // the probe response). Dedupe preserves first occurrence.
-      const merged = dedupePreserveOrder([...free, ...provider.candidateModels]);
+      // Static-first merge: operator-pinned model and curated fast free
+      // fallbacks run first, then any additional live-verified free models
+      // discovered by the probe. Dedupe preserves first occurrence.
+      const merged = dedupePreserveOrder([...provider.candidateModels, ...free]);
       const slot = probeCache[provider.name];
       if (slot) {
         slot.ts = Date.now();

@@ -27,8 +27,9 @@ interface RequestBody {
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 const MAX_HISTORY_TURNS = 6; // was 20 — most Q's only need the last ~3 turns
-const MAX_TOKENS = 320; // was 512 — concise answers, faster first-token
+const MAX_TOKENS = 1024; // headroom for free reasoning models so content isn't truncated to empty
 const TEMPERATURE = 0.3; // slightly lower = more deterministic, often faster
+const CONNECT_TIMEOUT_MS = 8_000; // abort only if response headers never arrive
 
 // ─── Short-TTL LRU cache ──────────────────────────────────────────────────────
 //
@@ -171,20 +172,29 @@ export async function POST(req: Request): Promise<Response> {
           defaultHeaders: provider.defaultHeaders,
         });
 
-        // 4s first-token budget. Free models regularly take 5-10s on cold
-        // start; aborting after 4s lets the route fall through to the next
-        // candidate instead of making the user wait. Once the first byte
-        // lands, the stream continues uninterrupted.
-        const result = await client.chat.completions.create(
-          {
-            model,
-            messages: chatMessages,
-            stream: true,
-            max_tokens: MAX_TOKENS,
-            temperature: TEMPERATURE,
-          },
-          { signal: AbortSignal.timeout(4_000) }
+        // Abort only if headers don't arrive within CONNECT_TIMEOUT_MS.
+        // Unlike AbortSignal.timeout(), clearing the timer once headers land
+        // keeps the body stream alive for slower free-tier reasoning models.
+        const connectController = new AbortController();
+        const connectTimer = setTimeout(
+          () => connectController.abort(new DOMException("Connect timeout", "TimeoutError")),
+          CONNECT_TIMEOUT_MS
         );
+        let result: Awaited<ReturnType<typeof client.chat.completions.create>>;
+        try {
+          result = await client.chat.completions.create(
+            {
+              model,
+              messages: chatMessages,
+              stream: true,
+              max_tokens: MAX_TOKENS,
+              temperature: TEMPERATURE,
+            },
+            { signal: connectController.signal }
+          );
+        } finally {
+          clearTimeout(connectTimer);
+        }
 
         const stream = new ReadableStream({
           async start(controller) {
@@ -248,9 +258,13 @@ export async function POST(req: Request): Promise<Response> {
                 fullReply += buffer;
               }
 
-              // Cache the final reply on success.
+              // Cache the final reply on success; if a reasoning model spent
+              // all tokens before emitting visible content, ask client to retry.
               if (fullReply.trim().length > 0) {
                 setCachedReply(lastUserContent, projectSlug, fullReply);
+              } else {
+                console.warn(`[chat/route] ${provider.name}/${model} returned empty content; signaling retry.`);
+                controller.enqueue(encoder.encode(`0:"__retry__"\n`));
               }
             } catch (streamErr) {
               console.error(`[chat/route] ${provider.name}/${model} stream error:`, streamErr);
@@ -280,6 +294,15 @@ export async function POST(req: Request): Promise<Response> {
         const message = error instanceof Error ? error.message : String(error);
         console.warn(`[chat/route] ${provider.name}/${model} failed: ${message}`);
         if (isCreditExhausted(error)) {
+          if (provider.name === "openrouter") {
+            // On OpenRouter, a 402 can mean just *this model* requires credits
+            // (e.g. a paid OPENROUTER_MODEL on a free-tier account). Continue
+            // so the `:free` fallback models still get tried.
+            console.warn(
+              `[chat/route] ${provider.name}/${model} requires credits, trying next candidate model.`
+            );
+            continue;
+          }
           console.warn(`[chat/route] ${provider.name} credits exhausted, skipping to next provider.`);
           break; // exit this provider's model loop
         }

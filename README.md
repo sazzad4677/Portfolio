@@ -82,7 +82,8 @@ npm install
 
 # 3. Configure Environment
 cp .env.local.example .env.local
-# Add your AI_GATEWAY_API_KEY (preferred) and/or OPENROUTER_API_KEY to .env.local
+# Add your OPENROUTER_API_KEY to .env.local (no credit card required)
+# Optionally add AI_GATEWAY_API_KEY if you have a card on file with Vercel
 ```
 
 ### Development
@@ -94,12 +95,24 @@ Navigate to [http://localhost:3000](http://localhost:3000).
 
 ### 🤖 AI Model Hosting
 
-The chat uses **Vercel AI Gateway** as its primary model host, with **OpenRouter** as a secondary fallback. The route in `src/app/api/chat/route.ts` iterates a cost-ordered list of (provider, model) pairs, with a 30s in-memory LRU cache for repeat questions and a silent client-side retry on mid-stream dropouts. To set it up:
+The chat runs on Vercel Edge (`src/app/api/chat/route.ts`) using any OpenAI-compatible Chat Completions endpoint, with a 30s in-memory LRU cache for repeat questions, a connect-only timeout (`8s`) so slower free-tier reasoning models aren't cut off mid-stream, and silent client-side retry (`__retry__`) on mid-stream dropouts or empty reasoning-only replies.
 
-1. **Vercel AI Gateway** (preferred) — `vercel.com/dashboard → AI Gateway → API Keys → Create`. Paste the key as `AI_GATEWAY_API_KEY` in `.env.local`. Free tier ships with **$5/month of credits** and no card required. Eligibility per model is dynamic, so check the live **Free Tier** list at `vercel.com/dashboard → AI Gateway → Models` before pinning `AI_GATEWAY_MODEL` — the default in `.env.local.example` is `openai/gpt-4o-mini` (reliably free-tier eligible), but you can swap it to any currently-eligible model without redeploying.
-2. **OpenRouter** (fallback) — only used if the gateway 429s, 5xx's, or returns **402** (credits exhausted, which short-circuits the rest of the gateway list). Get a free key at `openrouter.ai/keys` and set `OPENROUTER_API_KEY`. The route also runs a live probe of each provider's `GET /v1/models` once per hour to auto-discover current free models and drop dead ones.
+1. **OpenRouter free tier (recommended — no credit card required)**
+   - Get a free API key at [openrouter.ai/keys](https://openrouter.ai/keys) and set `OPENROUTER_API_KEY` in `.env.local` (and in Vercel → Project Settings → Environment Variables).
+   - Set `OPENROUTER_MODEL=openrouter/free` (OpenRouter's maintained router for free models). Do **not** use deprecated slugs like `meta-llama/llama-3.1-8b-instruct:free`, which return `404`.
+   - `src/lib/chatProviders.ts` keeps curated free fallbacks (`openrouter/free`, `recursive/flint-v1.1:free`, `liquid/lfm-3-1.7b:free`) so cold Edge isolates still respond immediately, and probes `GET /v1/models` once per hour per isolate (filtering out non-chat models such as audio/embedding models) to append additional live free models.
+   - If a pinned model requires credits (`402`) on OpenRouter, the route falls through to the `:free` fallback list rather than failing immediately.
+   - `MAX_TOKENS` is set to `800` to give free reasoning models enough headroom to finish reasoning and emit visible answer text.
 
-**Set a $5 budget cap** under the Vercel dashboard so a traffic spike can't burn past the free tier — the route will detect 402 and silently fall through to OpenRouter, but the cap is the real safety net.
+2. **Vercel AI Gateway (optional — credit card required)**
+   - Vercel requires a credit card on file in the dashboard to unlock AI Gateway's free credits (`403 customer_verification_required` without one).
+   - If you have a card on file, create a key at `vercel.com/dashboard → AI Gateway → API Keys` and set `AI_GATEWAY_API_KEY` (and optionally `AI_GATEWAY_MODEL`, default `openai/gpt-4o-mini`). When set, the gateway is tried before OpenRouter and falls back automatically on `401`/`402`/`403`/`429`/`5xx`.
+   - If you don't have a card on file, leave `AI_GATEWAY_API_KEY` unset so requests go straight to OpenRouter without wasting a failed round trip.
+
+> **Troubleshooting `502` errors:**
+> - Confirm real API keys are set (not the placeholder strings from `.env.local.example`) and redeploy after changing env vars in Vercel.
+> - Remove `AI_GATEWAY_API_KEY` if you haven't added a card to Vercel AI Gateway.
+> - Keep `OPENROUTER_MODEL=openrouter/free` (or another live `:free` model verified via OpenRouter's `/v1/models`).
 
 ---
 
